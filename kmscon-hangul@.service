@@ -1,0 +1,22 @@
+[Unit]
+Description=KMSCON with Hangul input on %I
+After=systemd-user-sessions.service plymouth-quit-wait.service rc-local.service systemd-vconsole-setup.service
+Before=getty.target
+Conflicts=getty@%i.service kmsconvt@%i.service
+After=getty@%i.service kmsconvt@%i.service
+OnFailure=getty@%i.service
+IgnoreOnIsolate=yes
+ConditionPathExists=/dev/tty0
+
+[Service]
+EnvironmentFile=-/etc/kmscon/hangul-native.env
+ExecStart=/opt/kmscon-hangul/bin/kmscon --vt=%I --no-switchvt
+UtmpIdentifier=%I
+TTYPath=/dev/%I
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+
+[Install]
+Alias=autovt@%i.service
+WantedBy=getty.target

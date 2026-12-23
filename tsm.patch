@@ -1,0 +1,92 @@
+diff --git a/src/tsm/libtsm.h b/src/tsm/libtsm.h
+index d6fd35e..f865b84 100644
+--- a/src/tsm/libtsm.h
++++ b/src/tsm/libtsm.h
+@@ -553,6 +553,8 @@ int tsm_vte_set_palette(struct tsm_vte *vte, const char *palette_name);
+ int tsm_vte_set_custom_palette(struct tsm_vte *vte, uint8_t (*palette)[3]);
+ 
+ void tsm_vte_get_def_attr(struct tsm_vte *vte, struct tsm_screen_attr *out);
++uint64_t tsm_vte_reset_serial(struct tsm_vte *vte);
++bool tsm_vte_fix_hangul_echo(struct tsm_vte *vte);
+ unsigned int tsm_vte_get_flags(struct tsm_vte *vte);
+ 
+ unsigned int tsm_vte_get_mouse_mode(struct tsm_vte *vte);
+diff --git a/src/tsm/libtsm.sym b/src/tsm/libtsm.sym
+index b51302c..b5d00f3 100644
+--- a/src/tsm/libtsm.sym
++++ b/src/tsm/libtsm.sym
+@@ -124,6 +124,8 @@ global:
+ LIBTSM_4_1 {
+ global:
+ 	tsm_vte_set_backspace_sends_delete;
++	tsm_vte_reset_serial;
++	tsm_vte_fix_hangul_echo;
+ 	tsm_vte_get_flags;
+ 	tsm_vte_set_mouse_cb;
+ 	tsm_vte_get_mouse_mode;
+diff --git a/src/tsm/meson.build b/src/tsm/meson.build
+index 1271e91..87058cc 100644
+--- a/src/tsm/meson.build
++++ b/src/tsm/meson.build
+@@ -38,7 +38,6 @@ libtsm = shared_library(
+ 
+ libtsm_dep = declare_dependency(
+     include_directories: '.',
+-    link_with: libtsm,
+     dependencies: deps,
+     sources: libtsm_srcs,
+ )
+diff --git a/src/tsm/tsm-vte.c b/src/tsm/tsm-vte.c
+index 204e224..af031a7 100644
+--- a/src/tsm/tsm-vte.c
++++ b/src/tsm/tsm-vte.c
+@@ -149,6 +149,7 @@ struct vte_saved_state {
+ };
+ 
+ struct tsm_vte {
++	uint64_t reset_serial;
+ 	unsigned long ref;
+ 	tsm_log_t llog;
+ 	void *llog_data;
+@@ -670,6 +671,33 @@ void tsm_vte_get_def_attr(struct tsm_vte *vte, struct tsm_screen_attr *out)
+ 	memcpy(out, &vte->def_attr, sizeof(*out));
+ }
+ 
++SHL_EXPORT
++uint64_t tsm_vte_reset_serial(struct tsm_vte *vte)
++{
++	return vte->reset_serial;
++}
++
++/* Called only after the exact N_TTY BS SP BS echo. The cursor is now
++ * over the trailing cell. Never infer width from an arbitrary space. */
++SHL_EXPORT
++bool tsm_vte_fix_hangul_echo(struct tsm_vte *vte)
++{
++	struct tsm_screen *s = vte->con;
++	unsigned x = s->cursor_x, y = s->cursor_y;
++	if (vte->state != STATE_GROUND || s->sb.pos || x < 1 || x + 1 >= s->size_x ||
++	    y >= s->size_y || (s->flags & (TSM_SCREEN_ALTERNATE | TSM_SCREEN_INSERT_MODE |
++					 TSM_SCREEN_REL_ORIGIN | TSM_SCREEN_HIDE_CURSOR)))
++		return false;
++	struct cell *c = &s->lines[y]->cells[x - 1];
++	if (c->width != 2 || c[1].ch != ' ' ||
++	    !((c->ch >= 0xac00 && c->ch <= 0xd7a3) ||
++	      (c->ch >= 0x3131 && c->ch <= 0x3163)))
++		return false;
++	tsm_screen_move_left(s, 1);
++	tsm_screen_erase_chars(s, 2);
++	return true;
++}
++
+ SHL_EXPORT
+ unsigned int tsm_vte_get_flags(struct tsm_vte *vte)
+ {
+@@ -849,6 +877,7 @@ void tsm_vte_reset(struct tsm_vte *vte)
+ 	if (!vte)
+ 		return;
+ 
++	++vte->reset_serial;
+ 	vte->flags = 0;
+ 	vte->flags |= TSM_VTE_FLAG_TEXT_CURSOR_MODE;
+ 	vte->flags |= TSM_VTE_FLAG_AUTO_REPEAT_MODE;

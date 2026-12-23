@@ -1,0 +1,560 @@
+diff --git a/src/input/input_internal.h b/src/input/input_internal.h
+index 9c5b1d4..556b32c 100644
+--- a/src/input/input_internal.h
++++ b/src/input/input_internal.h
+@@ -117,6 +117,7 @@ struct input {
+ 	unsigned int repeat_rate;
+ 	unsigned int repeat_delay;
+ 
++	struct input_dev *ko_alt_tap;
+ 	struct shl_hook *key_hook;
+ 	struct xkb_context *ctx;
+ 	struct xkb_keymap *keymap;
+diff --git a/src/input/input_uxkb.c b/src/input/input_uxkb.c
+index bc70d76..1397658 100644
+--- a/src/input/input_uxkb.c
++++ b/src/input/input_uxkb.c
+@@ -34,6 +34,7 @@
+ #include <xkbcommon/xkbcommon-compose.h>
+ #include <xkbcommon/xkbcommon.h>
+ #include "input.h"
++#include "../ko-options.h"
+ #include "input_fallback.xkb.bin.h"
+ #include "input_internal.h"
+ #include "shl/hook.h"
+@@ -240,6 +241,8 @@ int uxkb_dev_init(struct input_dev *dev)
+ 
+ void uxkb_dev_destroy(struct input_dev *dev)
+ {
++	if (dev->input->ko_alt_tap == dev)
++		dev->input->ko_alt_tap = NULL;
+ 	ev_eloop_rm_timer(dev->repeat_timer);
+ 	dev->repeat_timer = NULL;
+ }
+@@ -440,6 +443,46 @@ int uxkb_dev_process(struct input_dev *dev, uint16_t key_state, uint16_t code)
+ 	compose_state = dev->input->compose_state;
+ 	keycode = code + EVDEV_KEYCODE_OFFSET;
+ 
++	/* XKB가 오른쪽 Alt를 modifier로 등록하기 전에 처리한다.
++	 * Linux KEY_HANGEUL=122, KEY_RIGHTALT=100. F키와 외부 키맵은 불필요하다. */
++	unsigned mods = shl_get_xkb_mods(state) & ~INPUT_LOCK_MASK;
++	bool keep_alt = ko_option("KMSCON_KEEP_RALT");
++	bool tap_mode = !keep_alt && ko_option("KMSCON_RALT_TAP");
++	bool tapped = false;
++	if (key_state == KEY_PRESSED) {
++		dev->input->ko_alt_tap = NULL;
++		if (tap_mode && code == KEY_RIGHTALT && !mods && !dev->repeating &&
++		    xkb_state_key_get_one_sym(state, keycode) == XKB_KEY_Alt_R)
++			dev->input->ko_alt_tap = dev;
++	} else if (key_state == KEY_RELEASED && code == KEY_RIGHTALT &&
++		   dev->input->ko_alt_tap == dev) {
++		tapped = true;
++		dev->input->ko_alt_tap = NULL;
++	}
++	bool cancel = code == KEY_SPACE && mods == (INPUT_CONTROL_MASK | INPUT_SHIFT_MASK);
++	bool toggle = code == KEY_SPACE && mods == INPUT_SHIFT_MASK &&
++		      !ko_option("KMSCON_KEEP_SHIFT_SPACE");
++	if (code == KEY_HANGEUL ||
++	    (code == KEY_RIGHTALT && !keep_alt && !tap_mode) ||
++	    ((toggle || cancel) && key_state == KEY_PRESSED)) {
++		if (key_state != KEY_PRESSED)
++			return -ENOKEY;
++		if (compose_state)
++			xkb_compose_state_reset(compose_state);
++		if (dev->repeating) {
++			dev->repeating = false;
++			ev_timer_update(dev->repeat_timer, NULL);
++		}
++		/* Ctrl+Shift+Space는 앱에 한 바이트도 보내지 않는 비상 취소 키. */
++		one_sym = cancel ? XKB_KEY_Hangul_End : XKB_KEY_Hangul;
++		ret = uxkb_dev_fill_event(dev, &dev->event, keycode, 1, &one_sym);
++		if (ret)
++			return ret;
++		dev->event.handled = false;
++		shl_hook_call(dev->input->key_hook, dev->input, &dev->event);
++		return 0;
++	}
++
+ 	/*
+ 	 * To summarize the following convoluted logic:
+ 	 *
+@@ -528,7 +571,11 @@ int uxkb_dev_process(struct input_dev *dev, uint16_t key_state, uint16_t code)
+ 
+ 	uxkb_dev_repeat(dev, key_state);
+ 
+-	if (key_state == KEY_RELEASED)
++	if (tapped) {
++		one_sym = XKB_KEY_Hangul;
++		if (uxkb_dev_fill_event(dev, &dev->event, keycode, 1, &one_sym))
++			return -ENOKEY;
++	} else if (key_state == KEY_RELEASED)
+ 		return -ENOKEY;
+ 
+ 	dev->event.handled = false;
+@@ -547,6 +594,7 @@ unsigned int uxkb_dev_get_mods(struct input_dev *dev)
+ 
+ void uxkb_wake_up(struct input *input)
+ {
++	input->ko_alt_tap = NULL;
+ 	xkb_mod_mask_t locked_mods;
+ 	xkb_layout_index_t locked_layout;
+ 
+diff --git a/src/meson.build b/src/meson.build
+index 76b51d5..e6c1489 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -52,9 +52,12 @@ kmscon_srcs = [
+     'seat.c',
+     'config.c',
+     'main.c',
++    'korean.c',
+     'terminal.c',
+ ]
++ko_dep = dependency('libhangul', version: '>=0.2.0')
+ kmscon_dep = [
++    ko_dep,
+     xkbcommon_deps,
+     libtsm_deps,
+     threads_deps,
+@@ -75,3 +78,10 @@ kmscon = executable(
+     install: true,
+     install_dir: bindir,
+ )
++
++ko_test = executable('ko-test', ['ko-test.c', 'korean.c', 'seat.c', 'config.c'],
++    dependencies: kmscon_dep, export_dynamic: true, install: true, install_dir: 'libexec')
++test('korean-native', ko_test)
++
++ko_keys = executable('ko-keys', 'ko-keys.c', install: true, install_dir: 'libexec')
++test('korean-key-filter', ko_keys, args: ['--test'])
+diff --git a/src/misc/pty.c b/src/misc/pty.c
+index dafd8db..898f3c9 100644
+--- a/src/misc/pty.c
++++ b/src/misc/pty.c
+@@ -180,6 +180,34 @@ int kmscon_pty_set_conf(struct kmscon_pty *pty, const char *term, const char *co
+ 	return 0;
+ }
+ 
++/* 실제 PTY master의 상태를 읽는다. get_fd()는 이벤트 루프 fd이다. */
++int kmscon_pty_ko_state(struct kmscon_pty *pty, pid_t *owner)
++{
++	struct termios t;
++	if (!pty || tcgetattr(pty->fd, &t) < 0)
++		return -1;
++	*owner = tcgetpgrp(pty->fd);
++	if (*owner < 0)
++		return -1;
++	if (t.c_lflag & ECHO)
++		return 1;
++	/* canonical noecho는 차단한다. raw noecho는 Readline에서도 쓰인다. */
++	return (t.c_lflag & ICANON) ? -1 : 0;
++}
++
++bool kmscon_pty_echo_erase(struct kmscon_pty *pty, unsigned char erase)
++{
++	struct termios t;
++	const tcflag_t required = ICANON | ECHO | ECHOE;
++	return !tcgetattr(pty->fd, &t) && (t.c_lflag & required) == required &&
++	       !(t.c_lflag & ECHOPRT) && (t.c_iflag & IUTF8) && t.c_cc[VERASE] == erase;
++}
++
++static void enable_utf8_erase(struct termios *t)
++{
++	t->c_iflag |= IUTF8;
++}
++
+ int kmscon_pty_get_fd(struct kmscon_pty *pty)
+ {
+ 	if (!pty)
+@@ -309,6 +337,7 @@ static void setup_child(int master, bool backspace_delete, struct winsize *ws)
+ 		goto err_out;
+ 	}
+ 
++	enable_utf8_erase(&attr);
+ 	if (backspace_delete) {
+ 		/* erase character should be delete */
+ 		attr.c_cc[VERASE] = 0177;
+diff --git a/src/misc/pty.h b/src/misc/pty.h
+index ce6dd99..bd02550 100644
+--- a/src/misc/pty.h
++++ b/src/misc/pty.h
+@@ -58,6 +58,9 @@ int kmscon_pty_set_conf(struct kmscon_pty *pty, const char *term, const char *co
+ 			char **argv, const char *seat, unsigned int vtnr, bool do_reset,
+ 			bool backspace, bool oneshot);
+ 
++#include <sys/types.h>
++bool kmscon_pty_echo_erase(struct kmscon_pty *pty, unsigned char erase);
++int kmscon_pty_ko_state(struct kmscon_pty *pty, pid_t *owner);
+ int kmscon_pty_get_fd(struct kmscon_pty *pty);
+ void kmscon_pty_dispatch(struct kmscon_pty *pty);
+ 
+diff --git a/src/render/bbulk.c b/src/render/bbulk.c
+index b661bdd..f648fe2 100644
+--- a/src/render/bbulk.c
++++ b/src/render/bbulk.c
+@@ -441,8 +441,9 @@ static int bbulk_draw(struct kmscon_text *txt, const struct tsm_screen_cell *cel
+ 		for (posx = 0; posx < txt->cols; posx++) {
+ 			off = posx + posy * txt->cols;
+ 
+-			if (cursor->visible && cursor->x == posx && cursor->y == posy)
+-				bbulk_draw_cell(txt, &cursor->cell, posx, posy);
++			const struct tsm_screen_cell *overlay = kmscon_overlay(cursor, posx, posy);
++			if (overlay)
++				bbulk_draw_cell(txt, overlay, posx, posy);
+ 			else if (cells[off].attr2.blink && txt->blinking) {
+ 				struct tsm_screen_cell cell = cells[off];
+ 
+diff --git a/src/render/gltex.c b/src/render/gltex.c
+index b93a822..550afb2 100644
+--- a/src/render/gltex.c
++++ b/src/render/gltex.c
+@@ -588,8 +588,9 @@ static int gltex_draw(struct kmscon_text *txt, const struct tsm_screen_cell *cel
+ 		for (posx = 0; posx < txt->cols; posx++) {
+ 			off = posx + posy * txt->cols;
+ 
+-			if (cursor->visible && cursor->x == posx && cursor->y == posy)
+-				gltex_draw_cell(txt, &cursor->cell, posx, posy);
++			const struct tsm_screen_cell *overlay = kmscon_overlay(cursor, posx, posy);
++			if (overlay)
++				gltex_draw_cell(txt, overlay, posx, posy);
+ 			else if (cells[off].attr2.blink && txt->blinking) {
+ 				struct tsm_screen_cell cell = cells[off];
+ 
+diff --git a/src/render/text.c b/src/render/text.c
+index dd14122..ae4df0f 100644
+--- a/src/render/text.c
++++ b/src/render/text.c
+@@ -40,6 +40,7 @@
+ #include "shl/log.h"
+ #include "shl/misc.h"
+ #include "shl/register.h"
++#include "../ko-options.h"
+ #include "text.h"
+ #include "video/video.h"
+ 
+@@ -437,7 +438,8 @@ static bool is_vbar(enum tsm_screen_cursor_style style)
+  *
+  * Returns: 0 on success or negative error code if this glyph couldn't be drawn.
+  */
+-int kmscon_text_draw(struct kmscon_text *txt, struct tsm_screen *con, bool cursor_blink)
++int kmscon_text_draw(struct kmscon_text *txt, struct tsm_screen *con, bool cursor_blink,
++		     bool korean, uint32_t preedit)
+ {
+ 	const struct tsm_screen_cell *cells;
+ 	struct kmscon_cursor cursor = {0};
+@@ -446,7 +448,11 @@ int kmscon_text_draw(struct kmscon_text *txt, struct tsm_screen *con, bool curso
+ 	if (!txt || !con)
+ 		return -EINVAL;
+ 
++	if (txt->cols != tsm_screen_get_width(con) || txt->rows != tsm_screen_get_height(con))
++		return -EINVAL;
+ 	cells = tsm_screen_draw2(con);
++	if (!cells)
++		return -ENOMEM;
+ 	cursor.x = tsm_screen_get_cursor_x(con);
+ 	cursor.y = tsm_screen_get_cursor_y(con);
+ 	style = tsm_screen_get_cursor_style(con);
+@@ -469,6 +475,29 @@ int kmscon_text_draw(struct kmscon_text *txt, struct tsm_screen *con, bool curso
+ 		} else if (is_vbar(style))
+ 			cursor.cell.ch = FONT_VBAR;
+ 	}
++	/* 한글 모드는 파란 고정 블록으로 식별한다. 화면 복사와 힙 할당은 없다. */
++	if (korean && (!(tsm_screen_get_flags(con) & TSM_SCREEN_HIDE_CURSOR) ||
++		       (preedit && txt->cols >= 2 && ko_option("KMSCON_HIDDEN_CURSOR_PREEDIT"))) &&
++	    tsm_screen_sb_get_line_pos(con) == tsm_screen_sb_get_line_count(con) &&
++	    txt->cols && txt->rows && cursor.y < txt->rows) {
++		if (preedit && txt->cols >= 2 && cursor.x >= txt->cols - 1) {
++			if (cursor.y + 1 < txt->rows) {
++				cursor.x = 0;
++				++cursor.y;
++			} else
++				cursor.x = txt->cols - 2;
++		}
++		if (cursor.x >= txt->cols)
++			cursor.x = txt->cols - 1;
++		cursor.visible = true;
++		cursor.composing = preedit && txt->cols >= 2;
++		cursor.cell = (struct tsm_screen_cell){
++			.ch = cursor.composing ? preedit : cells[cursor.y * txt->cols + cursor.x].ch,
++			.fg = {255, 255, 255}, .bg = {28, 98, 189}
++		};
++		cursor.tail = cursor.cell;
++		cursor.tail.ch = 0;
++	}
+ 	return txt->ops->draw(txt, cells, &cursor);
+ }
+ 
+diff --git a/src/render/text.h b/src/render/text.h
+index d19233e..e67887e 100644
+--- a/src/render/text.h
++++ b/src/render/text.h
+@@ -74,8 +74,21 @@ struct kmscon_cursor {
+ 	unsigned int x;
+ 	unsigned int y;
+ 	bool visible;
++	bool composing;
++	struct tsm_screen_cell tail;
+ };
+ 
++/* 두 백엔드에 공통인 커서 및 조합 두 칸. 원래 화면 데이터는 읽기 전용. */
++static inline const struct tsm_screen_cell *
++kmscon_overlay(const struct kmscon_cursor *c, unsigned x, unsigned y)
++{
++	if (!c->visible || y != c->y)
++		return NULL;
++	if (x == c->x)
++		return &c->cell;
++	return c->composing && x == c->x + 1 ? &c->tail : NULL;
++}
++
+ struct kmscon_text_ops {
+ 	const char *name;
+ 	struct shl_module *owner;
+@@ -117,7 +130,8 @@ void kmscon_text_resize(struct kmscon_text *txt, unsigned int cols, unsigned int
+ int kmscon_text_rotate(struct kmscon_text *txt, enum Orientation orientation);
+ 
+ int kmscon_text_prepare(struct kmscon_text *txt, struct tsm_screen_attr *attr, bool blinking);
+-int kmscon_text_draw(struct kmscon_text *txt, struct tsm_screen *con, bool cursor_blink);
++int kmscon_text_draw(struct kmscon_text *txt, struct tsm_screen *con, bool cursor_blink,
++		     bool korean, uint32_t preedit);
+ int kmscon_text_draw_pointer(struct kmscon_text *txt, unsigned int x, unsigned int y);
+ int kmscon_text_render(struct kmscon_text *txt);
+ void kmscon_text_abort(struct kmscon_text *txt);
+diff --git a/src/terminal.c b/src/terminal.c
+index 4b7c102..1e8b732 100644
+--- a/src/terminal.c
++++ b/src/terminal.c
+@@ -32,6 +32,8 @@
+ 
+ #include <errno.h>
+ #include <inttypes.h>
++#include <xkbcommon/xkbcommon-keysyms.h>
++#include <linux/input-event-codes.h>
+ #include <libtsm.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -49,6 +51,8 @@
+ #include "shl/eloop.h"
+ #include "shl/log.h"
+ #include "shl/misc.h"
++#include "korean.h"
++#include "ko-options.h"
+ #include "terminal.h"
+ #include "video/video.h"
+ 
+@@ -95,6 +99,14 @@ struct kmscon_terminal {
+ 
+ 	struct tsm_screen *console;
+ 	struct tsm_vte *vte;
++	struct korean ko;
++	pid_t ko_owner;
++	/* 0 = idle, 1..3 = next byte of the expected kernel erase echo */
++	unsigned ko_erase;
++	uint64_t ko_erase_end;
++	unsigned char ko_verase;
++	pid_t ko_erase_owner;
++	bool ko_preview;
+ 	struct kmscon_pty *pty;
+ 	struct ev_fd *ptyfd;
+ 
+@@ -311,6 +323,27 @@ static void disable_screen(struct screen *scr)
+ 	scr->enabled = false;
+ }
+ 
++/* 셸과 편집기가 바뀌면 이전 조합 내용을 새 프로세스에 보내지 않는다. */
++static uint64_t ko_ms(void)
++{
++	struct timespec t;
++	clock_gettime(CLOCK_MONOTONIC,&t);
++	return (uint64_t)t.tv_sec*1000 + t.tv_nsec/1000000;
++}
++
++static bool ko_sync(struct kmscon_terminal *term)
++{
++	pid_t owner = 0;
++	int state = kmscon_pty_ko_state(term->pty, &owner);
++	bool blocked = state < 0 || (!state && ko_option("KMSCON_STRICT_NOECHO"));
++	if (blocked || (term->ko.active && owner != term->ko_owner))
++		ko_reset(&term->ko);
++	term->ko_owner = owner;
++	term->ko_preview = !blocked && !ko_option("KMSCON_HIDE_PREEDIT") &&
++			   (state || !ko_option("KMSCON_HIDE_RAW_PREEDIT"));
++	return !blocked;
++}
++
+ static void do_redraw_screen(struct screen *scr)
+ {
+ 	struct tsm_screen_attr attr;
+@@ -330,7 +363,11 @@ static void do_redraw_screen(struct screen *scr)
+ 
+ 	tsm_vte_get_def_attr(scr->term->vte, &attr);
+ 	kmscon_text_prepare(scr->txt, &attr, scr->term->blinking);
+-	kmscon_text_draw(scr->txt, scr->term->console, scr->term->cursor_blinking);
++	if (scr->term->ko.active)
++		ko_sync(scr->term);
++	bool active = scr->term->ko.active;
++	kmscon_text_draw(scr->txt, scr->term->console, scr->term->cursor_blinking,
++			 active, scr->term->ko_preview ? ko_preedit(&scr->term->ko) : 0);
+ 	draw_pointer(scr);
+ 	kmscon_text_render(scr->txt);
+ 
+@@ -1021,9 +1058,38 @@ static void input_event(struct input *input, struct input_key_event *ev, void *d
+ 	/* TODO: xkbcommon supports multiple keysyms, but it is currently
+ 	 * unclear how this feature will be used. There is no keymap, which
+ 	 * uses this, yet. */
+-	if (ev->num_syms > 1)
++	if (ev->num_syms != 1)
+ 		return;
+ 
++	bool was_active = term->ko.active;
++	uint32_t sym = ev->keysyms[0];
++	bool permitted = !(was_active || sym == XKB_KEY_Hangul) || ko_sync(term);
++	/* 일반 셸은 Enter 후 영문, 대체 화면 편집기는 연속 한글 입력을 유지한다. */
++	term->ko.reset_enter = !(tsm_screen_get_flags(term->console) & TSM_SCREEN_ALTERNATE)
++				&& !ko_option("KMSCON_KEEP_ENTER");
++	/* Shift+Space must still insert a space at a canonical no-echo prompt. */
++	if (!permitted && sym == XKB_KEY_Hangul && ev->keycode == KEY_SPACE + 8) {
++		tsm_vte_handle_keyboard(term->vte, XKB_KEY_space, ' ', ev->mods, ' ');
++		ev->handled = true;
++		redraw_all(term);
++		return;
++	}
++	if ((!permitted && sym == XKB_KEY_Hangul) || ko_key(&term->ko, sym, ev->mods)) {
++		tsm_screen_sb_reset(term->console);
++		redraw_all(term);
++		ev->handled = true;
++		return;
++	}
++	if (was_active && !term->ko.active)
++		redraw_all(term);
++
++	if (sym == XKB_KEY_BackSpace && !(ev->mods & ~INPUT_LOCK_MASK) &&
++	    ko_option("KMSCON_WIDE_ERASE")) {
++		term->ko_erase_end = ko_ms() + 200;
++		term->ko_verase = term->conf->backspace_delete ? 127 : 8;
++		term->ko_erase = kmscon_pty_echo_erase(term->pty, term->ko_verase) &&
++			kmscon_pty_ko_state(term->pty, &term->ko_erase_owner) == 1 ? 1 : 0;
++	}
+ 	if (tsm_vte_handle_keyboard(term->vte, ev->keysyms[0], ev->ascii, ev->mods,
+ 				    ev->codepoints[0])) {
+ 		tsm_screen_sb_reset(term->console);
+@@ -1199,6 +1265,11 @@ static void pointer_event(struct input *input, struct input_pointer_event *ev, v
+ 	if (!term->opened || !term->awake || !kmscon_session_get_foreground(term->session))
+ 		return;
+ 
++	if (ev->event == POINTER_BUTTON && term->ko.active && ko_sync(term)) {
++		ko_flush(&term->ko);
++		redraw_all(term);
++	}
++
+ 	if (ev->event == POINTER_MOVED) {
+ 		term->pointer.x = ev->pointer_x;
+ 		term->pointer.y = ev->pointer_y;
+@@ -1324,6 +1395,8 @@ static int terminal_open(struct kmscon_terminal *term)
+ static void terminal_close(struct kmscon_terminal *term)
+ {
+ 	kmscon_asciinema_pause(term->asciinema);
++	term->ko_erase = 0;
++	ko_reset(&term->ko);
+ 	kmscon_pty_close(term->pty);
+ 	term->opened = false;
+ }
+@@ -1368,6 +1441,8 @@ void terminal_activate(struct kmscon_terminal *term)
+ 
+ void terminal_deactivate(struct kmscon_terminal *term)
+ {
++	term->ko_erase = 0;
++	ko_reset(&term->ko);
+ 	term->awake = false;
+ 	hw_cursor_hide(term);
+ 	if (term->conf->blink) {
+@@ -1381,7 +1456,9 @@ void terminal_destroy(struct kmscon_terminal *term)
+ {
+ 	log_debug("free terminal object %p", term);
+ 
++	/* 한글 상태는 세션 단위로 관리한다. */
+ 	terminal_close(term);
++	hangul_ic_delete(term->ko.hic);
+ 	rm_all_screens(term);
+ 	ev_eloop_rm_timer(term->blink_timer);
+ 	ev_eloop_rm_timer(term->blink_cursor);
+@@ -1404,7 +1481,43 @@ static void pty_input(struct kmscon_pty *pty, const char *u8, size_t len, void *
+ 	struct kmscon_terminal *term = data;
+ 
+ 	if (len) {
+-		tsm_vte_input(term->vte, u8, len);
++		/* No buffering, no PTY injection. Fail closed on unrelated output. */
++		if (term->ko_erase) {
++			pid_t owner;
++			if (ko_ms() > term->ko_erase_end || !kmscon_pty_echo_erase(pty, term->ko_verase) ||
++			    kmscon_pty_ko_state(pty, &owner) != 1 || owner != term->ko_erase_owner)
++				term->ko_erase = 0;
++		}
++		while (len && term->ko_erase) {
++			if (*u8 != "\b \b"[term->ko_erase - 1]) {
++				term->ko_erase = 0;
++				break;
++			}
++			tsm_vte_input(term->vte, u8++, 1);
++			--len;
++			if (++term->ko_erase == 4) {
++				tsm_vte_fix_hangul_echo(term->vte);
++				term->ko_erase = 0;
++			}
++		}
++		if (term->ko.active)
++			ko_sync(term);
++		/* 같은 read에 1049h와 1049l이 함께 와도 각 전환을 감지한다.
++		 * 실제 해석은 libtsm에 맡기며 분할 수신된 CSI도 처리한다. */
++		while (len && term->ko.active) {
++			uint64_t serial = tsm_vte_reset_serial(term->vte);
++			unsigned flags = tsm_screen_get_flags(term->console);
++			const char *next = memchr(u8 + 1, 27, len - 1);
++			size_t n = next ? (size_t)(next - u8) : len;
++			tsm_vte_input(term->vte, u8, n);
++			u8 += n;
++			len -= n;
++			if (serial != tsm_vte_reset_serial(term->vte) ||
++			    ((flags ^ tsm_screen_get_flags(term->console)) & TSM_SCREEN_ALTERNATE))
++				ko_reset(&term->ko);
++		}
++		if (len)
++			tsm_vte_input(term->vte, u8, len);
+ 		redraw_all(term);
+ 	}
+ }
+@@ -1430,6 +1543,11 @@ static void pty_event(struct ev_fd *fd, int mask, void *data)
+ 	kmscon_pty_dispatch(term->pty);
+ }
+ 
++static void ko_send(void *data, const char *u8, size_t len)
++{
++	kmscon_pty_write(data, u8, len);
++}
++
+ static void write_event(struct tsm_vte *vte, const char *u8, size_t len, void *data)
+ {
+ 	struct kmscon_terminal *term = data;
+@@ -1509,6 +1627,13 @@ struct kmscon_terminal *terminal_new(struct kmscon_session *session, unsigned in
+ 	if (ret)
+ 		goto err_pty;
+ 
++	term->ko.hic = hangul_ic_new("2");
++	if (!term->ko.hic)
++		goto err_ptyfd;
++	hangul_ic_set_output_mode(term->ko.hic, HANGUL_OUTPUT_SYLLABLE);
++	term->ko.send = ko_send;
++	term->ko.data = term->pty;
++
+ 	ret = input_register_key_cb(term->input, input_event, term);
+ 	if (ret)
+ 		goto err_ptyfd;
+@@ -1547,6 +1672,8 @@ err_pointer:
+ err_input:
+ 	input_unregister_key_cb(term->input, input_event, term);
+ err_ptyfd:
++	if (term->ko.hic)
++		hangul_ic_delete(term->ko.hic);
+ 	ev_eloop_rm_fd(term->ptyfd);
+ err_pty:
+ 	kmscon_pty_unref(term->pty);
